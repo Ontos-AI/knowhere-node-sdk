@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.1.1
+
+### Patch Changes
+
+- [#152](https://github.com/Ontos-AI/knowhere-node-sdk/pull/152) [`4eb22fa`](https://github.com/Ontos-AI/knowhere-node-sdk/commit/4eb22fa60d738c145940d99c2f53ceb77f018658) Thanks [@suguanYang](https://github.com/suguanYang)! - Read ZIP64 data descriptors from the archive directory so streamed results and resumed snapshot synchronization can finish integrity checks without loading the whole archive into memory.
+
 ## 3.1.0
 
 ### Minor Changes
