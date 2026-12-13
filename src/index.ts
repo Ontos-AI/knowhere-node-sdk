@@ -158,6 +158,7 @@ export {
   // Base errors
   KnowhereError,
   ParsedDocumentArchiveError,
+  ParsedDocumentVerificationError,
   NetworkError,
   TimeoutError,
   PollingTimeoutError,

@@ -10,10 +10,10 @@ import Parse from 'unzipper/lib/parse.js';
 import type { Entry as SequentialEntry } from 'unzipper';
 import { ParsedDocumentArchiveError } from '../errors/parsed-document-archive-error.js';
 import createArchiveEntry from './create-archive-entry.js';
+import isSnapshotPath from './is-snapshot-path.js';
+import downloadArchiveStream from './download-archive-stream.js';
 import { normalizeResultPath } from './parsed-document-storage.js';
 import {
-  isSnapshotPath,
-  createDownloadIdentity,
   type ArchiveSource,
   type ArchiveEntry,
   type ArchiveReadParams,
@@ -29,20 +29,11 @@ export async function openSequentialArchive(
   identity: string,
   validateResponse?: (response: Response) => Response,
 ): Promise<ArchiveSource> {
-  // Cached verification streams the entire pinned object through its Range validator.
-  let response: Response = await fetch(params.resultUrl, {
-    signal: params.signal,
-    headers: validateResponse ? { Range: 'bytes=0-' } : undefined,
-  });
-  if (!response.ok || !response.body)
-    throw new Error(`Parsed result download failed (HTTP ${response.status}).`);
-  if (validateResponse) response = validateResponse(response);
-  else if (createDownloadIdentity(params.jobId, response) !== identity) {
-    await response.body.cancel();
-    throw new Error('Parsed result archive identity changed before sequential download.');
-  }
-  const body: ReadableStream<Uint8Array> | null = response.body;
-  if (!body) throw new Error('Parsed result download returned an empty body.');
+  const body: ReadableStream<Uint8Array> = await downloadArchiveStream(
+    params,
+    identity,
+    validateResponse,
+  );
   let directory: string;
   try {
     directory = await mkdtemp(join(tmpdir(), 'knowhere-sync-'));

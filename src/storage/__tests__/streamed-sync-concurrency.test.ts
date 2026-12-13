@@ -225,6 +225,147 @@ function createSegmentDeadline(): AbortController {
   return controller;
 }
 
+function synchronizePinned(
+  fixture: Fixture,
+  signal?: AbortSignal,
+): Promise<KnowledgeSyncParsedDocumentResponse> {
+  const resultUrl: string = 'https://archive.example/result.zip';
+  return syncRemoteResultArchive({
+    documentId: 'document',
+    revisionKey: 'snapshot',
+    jobId: 'job',
+    resultUrl,
+    storage: fixture.storage,
+    signal,
+    retainResultArchive: true,
+    snapshot: {
+      snapshotId: 'snapshot',
+      stage: 'final',
+      documentId: 'document',
+      jobId: 'job',
+      jobResultId: 'result',
+      resultUrl,
+      resultUrlExpiresAt: new Date('2030-01-01'),
+      checksum: createHash('sha256').update(fixture.archive).digest('hex'),
+    },
+  });
+}
+
+describe('verification from a Range directory', () => {
+  it('resumes a complete prefix and retains the verified ZIP without a disk spool', async () => {
+    const spool = vi
+      .spyOn(await import('../sequential-parsed-document-archive.js'), 'openSequentialArchive')
+      .mockRejectedValue(Object.assign(new Error('No scratch space'), { code: 'ENOSPC' }));
+    const fixture: Fixture = await createFixture({ entropyBytes: 1_200_000, fileCount: 2 });
+    await expect(synchronizePinned(fixture)).resolves.toMatchObject({ completed: true });
+    const progress: ParsedDocumentSyncProgress = fixture.progress.at(-1)!;
+    fixture.progress.push({ ...progress, status: 'running' });
+    fixture.objects.delete('.knowhere-sdk/commit.json');
+    fixture.objects.delete('result.zip');
+    fixture.started.length = 0;
+    await expect(synchronizePinned(fixture)).resolves.toMatchObject({ completed: true });
+    expect(fixture.started).toEqual(['result.zip']);
+    expect(fixture.objects.has('.knowhere-sdk/commit.json')).toBe(true);
+    expect(Buffer.compare(fixture.objects.get('result.zip')!, fixture.archive)).toBe(0);
+    expect(spool).not.toHaveBeenCalled();
+  });
+
+  it('fails closed if the Range directory and the hashed response disagree even on metadata', async () => {
+    const fixture: Fixture = await createFixture();
+    const original: Uint8Array = fixture.archive.slice();
+    const directory: number = Buffer.from(fixture.archive).indexOf(Buffer.from('504b0102', 'hex'));
+    expect(directory).toBeGreaterThan(0);
+    // Change the central directory external attributes, leaving payloads and CRCs intact.
+    fixture.archive[directory + 38] ^= 1;
+    const rangeFetch: typeof fetch = fetch;
+    vi.stubGlobal('fetch', (url: Parameters<typeof fetch>[0], init?: RequestInit) =>
+      new Headers(init?.headers).has('range')
+        ? rangeFetch(url, init)
+        : Promise.resolve(
+            new Response(original.slice(), {
+              headers: { etag: '"archive"', 'content-length': String(original.length) },
+            }),
+          ),
+    );
+    await expect(synchronizePinned({ ...fixture, archive: original })).rejects.toMatchObject({
+      code: 'ARCHIVE_VERIFICATION_FAILED',
+      cause: { message: 'Parsed ZIP directory changed during checksum verification.' },
+    });
+    expect(fixture.objects.has('.knowhere-sdk/commit.json')).toBe(false);
+  });
+
+  it('rejects a forged checkpoint even if all ZIP bytes still match the published checksum', async () => {
+    const fixture: Fixture = await createFixture();
+    await synchronizePinned(fixture);
+    const progress: ParsedDocumentSyncProgress = fixture.progress.at(-1)!;
+    fixture.progress.push({
+      ...progress,
+      status: 'running',
+      archiveEntryHashes: ['forged', ...(progress.archiveEntryHashes ?? []).slice(1)],
+    });
+    fixture.objects.delete('.knowhere-sdk/commit.json');
+    await expect(synchronizePinned(fixture)).rejects.toMatchObject({
+      code: 'ARCHIVE_VERIFICATION_FAILED',
+    });
+    expect(fixture.objects.has('.knowhere-sdk/commit.json')).toBe(false);
+  });
+
+  it('preserves cancellation during verification and never publishes the prefix', async () => {
+    const fixture: Fixture = await createFixture();
+    const controller = new AbortController();
+    const cancellation = new Error('cancel verification');
+    const original: typeof fetch = fetch;
+    vi.stubGlobal('fetch', (url: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      if (!new Headers(init?.headers).has('range')) controller.abort(cancellation);
+      return original(url, init);
+    });
+    await expect(synchronizePinned(fixture, controller.signal)).rejects.toBe(cancellation);
+    expect(fixture.objects.has('.knowhere-sdk/commit.json')).toBe(false);
+    expect(fixture.progress.at(-1)?.status).toBe('running');
+  });
+
+  it('rejects a complete prefix followed by a truncated or extended response', async () => {
+    for (const delta of [-1, 1]) {
+      const fixture: Fixture = await createFixture();
+      const original: typeof fetch = fetch;
+      const bytes = new Uint8Array(fixture.archive.length + delta);
+      bytes.set(fixture.archive.subarray(0, bytes.length));
+      vi.stubGlobal('fetch', (url: Parameters<typeof fetch>[0], init?: RequestInit) =>
+        new Headers(init?.headers).has('range')
+          ? original(url, init)
+          : Promise.resolve(
+              new Response(bytes, {
+                headers: { etag: '"archive"', 'content-length': String(fixture.archive.length) },
+              }),
+            ),
+      );
+      await expect(synchronizePinned(fixture)).rejects.toMatchObject({
+        code: 'ARCHIVE_VERIFICATION_FAILED',
+      });
+      expect(fixture.objects.has('.knowhere-sdk/commit.json')).toBe(false);
+    }
+  });
+
+  it('does not retain a different ZIP served after verification under the same entity tag', async () => {
+    const fixture: Fixture = await createFixture();
+    const original: typeof fetch = fetch;
+    let downloads: number = 0;
+    vi.stubGlobal('fetch', (url: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      if (!new Headers(init?.headers).has('range') && ++downloads === 2)
+        return Promise.resolve(
+          new Response(new Uint8Array(fixture.archive.length), {
+            headers: { etag: '"archive"', 'content-length': String(fixture.archive.length) },
+          }),
+        );
+      return original(url, init);
+    });
+    await expect(synchronizePinned(fixture)).resolves.toMatchObject({ completed: true });
+    expect(downloads).toBe(2);
+    expect(fixture.objects.has('result.zip')).toBe(false);
+    expect(fixture.objects.has('.knowhere-sdk/commit.json')).toBe(true);
+  });
+});
+
 describe('bounded parsed archive concurrency', () => {
   it.each([false, true])(
     'verifies an immutable snapshot containing byte-identical repeated resources with cache %s',
