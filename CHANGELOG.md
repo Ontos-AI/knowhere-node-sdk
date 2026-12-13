@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.1.2
+
+### Patch Changes
+
+- [#154](https://github.com/Ontos-AI/knowhere-node-sdk/pull/154) [`5419cbf`](https://github.com/Ontos-AI/knowhere-node-sdk/commit/5419cbfafcda8134934aa571f416932c65260adf) Thanks [@suguanYang](https://github.com/suguanYang)! - Verify Range-backed snapshots without writing the entire ZIP to temporary disk. Preserve checkpoint, directory, CRC and SHA-256 checks during resume and validate optional archive retention.
+
 ## 3.1.1
 
 ### Patch Changes
