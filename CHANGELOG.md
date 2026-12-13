@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.1.3
+
+### Patch Changes
+
+- [#156](https://github.com/Ontos-AI/knowhere-node-sdk/pull/156) [`919d8a1`](https://github.com/Ontos-AI/knowhere-node-sdk/commit/919d8a1ba480346ca4e423169f93969d11d0586f) Thanks [@suguanYang](https://github.com/suguanYang)! - Report optional ZIP retention separately from successful document synchronization. Include the stage, bytes read, elapsed time and remaining segment budget without exposing storage keys or signed links.
+
 ## 3.1.2
 
 ### Patch Changes
