@@ -1,5 +1,5 @@
 import { createHash } from 'crypto';
-import { Readable, Transform } from 'stream';
+import { addAbortSignal, Readable, Transform } from 'stream';
 import { pipeline } from 'stream/promises';
 import { mkdtemp, open, rm, type FileHandle } from 'fs/promises';
 import { tmpdir } from 'os';
@@ -81,12 +81,8 @@ export async function openSequentialArchive(
   });
   // unzipper emits a separate stream per entry. Destroying the parser alone
   // leaves a consumer waiting forever for the rest of a truncated entry.
-  let activeEntry: SequentialEntry | undefined;
-  let activeDrain: Transform | undefined;
-  const failEntry = (error: Error): void => {
-    activeEntry?.destroy(error);
-    activeDrain?.destroy(error);
-  };
+  const entryFailure = new AbortController();
+  const failEntry = (error: Error): void => entryFailure.abort(error);
   parser.on('error', failEntry);
   const completed: Promise<void> = pipeline(input, spool, parser, { signal: params.signal });
   void completed.catch(failEntry);
@@ -114,13 +110,8 @@ export async function openSequentialArchive(
     entries: (async function* (): AsyncGenerator<ArchiveEntry> {
       for await (const value of parser) {
         const entry: SequentialEntry = value as SequentialEntry;
-        activeEntry = entry;
         if (entry.type === 'Directory' || !isSnapshotPath(entry.path)) {
-          const drain = entry.autodrain();
-          activeDrain = drain;
-          await drain.promise();
-          activeDrain = undefined;
-          activeEntry = undefined;
+          await addAbortSignal(entryFailure.signal, entry.autodrain()).promise();
           continue;
         }
         const path: string = normalizeResultPath(entry.path);
@@ -155,10 +146,10 @@ export async function openSequentialArchive(
                   decodedEntryCount += 1;
                 },
               }),
+              { signal: entryFailure.signal },
             );
           },
         };
-        activeEntry = undefined;
       }
       await completed;
       if (params.snapshot && archiveHash.digest('hex') !== params.snapshot.checksum)
