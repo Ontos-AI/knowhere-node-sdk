@@ -203,10 +203,6 @@ export async function syncRemoteResultArchive(
       if (committed) {
         if (source.verifyArchiveChecksum) {
           await source.verifyArchiveChecksum(previous.archiveEntryHashes ?? []);
-          if (params.retainResultArchive && !source.isCached)
-            await retainArchive(transferParams, source.downloadIdentity).catch(
-              (): void => undefined,
-            );
         } else {
           await verifySequentialCheckpoint(
             transferParams,
@@ -214,12 +210,18 @@ export async function syncRemoteResultArchive(
             previous.archiveEntryHashes ?? [],
           );
         }
+        const canRetain: boolean = Boolean(source.verifyArchiveChecksum || source.readArchive);
+        const archiveRetention: ArchiveRetention | undefined =
+          params.retainResultArchive && !source.isCached && canRetain
+            ? await retainArchive(transferParams, source, deadline, startedAt + deadlineMs, true)
+            : undefined;
         return {
           documentId: params.documentId,
           revisionKey: params.revisionKey,
           snapshot: params.snapshot,
           completed: true,
           commit: committed,
+          ...(archiveRetention ? { archiveRetention } : {}),
         };
       }
     }
@@ -309,19 +311,17 @@ export async function syncRemoteResultArchive(
       },
       { signal, isSegmentBoundary: true },
     );
-    if (params.retainResultArchive && !source.isCached) {
-      try {
-        await retainArchive(transferParams, source.downloadIdentity);
-      } catch {
-        /* Optional archive retention never invalidates a committed snapshot. */
-      }
-    }
+    const archiveRetention: ArchiveRetention | undefined =
+      params.retainResultArchive && !source.isCached
+        ? await retainArchive(transferParams, source, deadline, startedAt + deadlineMs, false)
+        : undefined;
     return {
       documentId: params.documentId,
       revisionKey: params.revisionKey,
       completed: true,
       snapshot: params.snapshot,
       commit,
+      ...(archiveRetention ? { archiveRetention } : {}),
     };
   } catch (error) {
     controller.abort(error);
@@ -805,48 +805,71 @@ async function verifySequentialCheckpoint(
   }
   if (seen.size !== expected.length)
     throw new Error('Parsed snapshot archive entry count changed during checksum verification.');
-  if (params.retainResultArchive && source.readArchive) {
+}
+
+type ArchiveRetention = NonNullable<KnowledgeSyncParsedDocumentResponse['archiveRetention']>;
+
+async function retainArchive(
+  params: StreamedSyncParams,
+  source: ArchiveSource,
+  deadline: AbortSignal,
+  expiresAt: number,
+  useVerifiedSpool: boolean,
+): Promise<ArchiveRetention> {
+  const startedAt: number = Date.now();
+  let stage: ArchiveRetention['stage'] = 'download';
+  let bytesRead: number = 0;
+  const report = (outcome: ArchiveRetention['outcome']): ArchiveRetention => ({
+    outcome,
+    stage,
+    bytesRead,
+    durationMs: Math.max(0, Date.now() - startedAt),
+    remainingMsAtStart: Math.max(0, expiresAt - startedAt),
+  });
+  // The document is already committed. Only report bounded metadata about this separate copy.
+  try {
+    const input: ReadableStream<Uint8Array> =
+      useVerifiedSpool && source.readArchive
+        ? source.readArchive()
+        : await downloadArchiveStream(params, source.downloadIdentity);
+    stage = 'transfer';
+    const checksum: string | undefined = params.snapshot?.checksum;
+    const hash: Hash | undefined = checksum === undefined ? undefined : createHash('sha256');
+    const body: ReadableStream<Uint8Array> = input.pipeThrough(
+      new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller): void {
+          bytesRead += chunk.byteLength;
+          hash?.update(chunk);
+          controller.enqueue(chunk);
+        },
+        flush(): void {
+          if (hash && hash.digest('hex') !== checksum) {
+            stage = 'checksum';
+            throw new Error('Optional archive checksum mismatch.');
+          }
+          stage = 'finalize';
+        },
+      }),
+      { signal: params.signal },
+    );
     await writeStream(params.storage, {
       documentId: params.documentId,
       revisionKey: params.revisionKey,
       path: 'result.zip',
-      body: source.readArchive(),
+      body,
       contentType: 'application/zip',
       signal: params.signal,
-    }).catch((): void => undefined);
+    });
+    return report('stored');
+  } catch (error) {
+    if (deadline.aborted && params.signal?.reason === deadline.reason)
+      return report('segment_deadline');
+    if (params.signal?.aborted) return report('cancelled');
+    const status: unknown = error instanceof Error && 'status' in error ? error.status : undefined;
+    if (typeof status === 'number' && Number.isInteger(status) && status >= 400 && status < 600)
+      return { ...report('failed'), httpStatus: status };
+    return report('failed');
   }
-}
-
-async function retainArchive(params: StreamedSyncParams, expectedIdentity: string): Promise<void> {
-  const input: ReadableStream<Uint8Array> = await downloadArchiveStream(params, expectedIdentity);
-  // Retention is optional and runs after publication. Only finish the upload
-  // when this response has the same SHA-256 as the verified snapshot.
-  const checksum: string | undefined = params.snapshot?.checksum;
-  const hash: Hash = createHash('sha256');
-  const body: ReadableStream<Uint8Array> =
-    checksum === undefined
-      ? input
-      : input.pipeThrough(
-          new TransformStream<Uint8Array, Uint8Array>({
-            transform(chunk, controller): void {
-              hash.update(chunk);
-              controller.enqueue(chunk);
-            },
-            flush(): void {
-              if (hash.digest('hex') !== checksum)
-                throw new Error('Optional archive checksum mismatch.');
-            },
-          }),
-          { signal: params.signal },
-        );
-  await writeStream(params.storage, {
-    documentId: params.documentId,
-    revisionKey: params.revisionKey,
-    path: 'result.zip',
-    body,
-    contentType: 'application/zip',
-    signal: params.signal,
-  });
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
