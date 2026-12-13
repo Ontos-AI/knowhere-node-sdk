@@ -1,5 +1,12 @@
 # @ontos-ai/knowhere-mcp
 
+## 3.1.11
+
+### Patch Changes
+
+- Updated dependencies [[`4eb22fa`](https://github.com/Ontos-AI/knowhere-node-sdk/commit/4eb22fa60d738c145940d99c2f53ceb77f018658)]:
+  - @ontos-ai/knowhere-sdk@3.1.1
+
 ## 3.1.10
 
 ### Patch Changes
