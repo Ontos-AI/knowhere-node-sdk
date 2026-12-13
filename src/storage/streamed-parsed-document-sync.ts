@@ -533,6 +533,7 @@ export async function openArchiveTransport(
   params: StreamedSyncParams | ArchiveReadParams,
   previous: ParsedDocumentSyncProgress | null,
   prepared: Awaited<ReturnType<typeof prepareCachedArchive>> | undefined,
+  selectedPaths?: ReadonlySet<string>,
 ): Promise<ArchiveSource> {
   const resultUrl: string = prepared?.resultUrl ?? params.resultUrl;
   const archiveCacheBypassed: boolean | undefined =
@@ -619,8 +620,11 @@ export async function openArchiveTransport(
         ),
       )
       .digest('hex');
+    // Deduplication compares decoded bytes. Only fetch bodies the reader requested.
     const canonicalFiles: readonly FileEntry[] = await deduplicateArchiveEntries(
-      files,
+      selectedPaths
+        ? files.filter((file) => selectedPaths.has(normalizeResultPath(file.filename)))
+        : files,
       rangeSignal,
     );
     return {

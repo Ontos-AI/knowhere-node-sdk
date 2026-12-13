@@ -15,7 +15,7 @@ export async function* streamResultFiles(
   const signal = options.signal
     ? AbortSignal.any([options.signal, controller.signal])
     : controller.signal;
-  const source = await openArchiveTransport({ jobId, resultUrl, signal }, null, undefined);
+  const source = await openArchiveTransport({ jobId, resultUrl, signal }, null, undefined, paths);
   try {
     for await (const entry of source.entries) {
       signal.throwIfAborted();

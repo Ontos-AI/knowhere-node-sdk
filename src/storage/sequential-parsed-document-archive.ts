@@ -79,9 +79,17 @@ export async function openSequentialArchive(
       );
     },
   });
+  // unzipper emits a separate stream per entry. Destroying the parser alone
+  // leaves a consumer waiting forever for the rest of a truncated entry.
+  let activeEntry: SequentialEntry | undefined;
+  let activeDrain: Transform | undefined;
+  const failEntry = (error: Error): void => {
+    activeEntry?.destroy(error);
+    activeDrain?.destroy(error);
+  };
+  parser.on('error', failEntry);
   const completed: Promise<void> = pipeline(input, spool, parser, { signal: params.signal });
-  // A bounded return or storage failure destroys this pipeline in close().
-  void completed.catch((): void => undefined);
+  void completed.catch(failEntry);
   return {
     identity,
     downloadIdentity: identity,
@@ -106,8 +114,13 @@ export async function openSequentialArchive(
     entries: (async function* (): AsyncGenerator<ArchiveEntry> {
       for await (const value of parser) {
         const entry: SequentialEntry = value as SequentialEntry;
+        activeEntry = entry;
         if (entry.type === 'Directory' || !isSnapshotPath(entry.path)) {
-          await entry.autodrain().promise();
+          const drain = entry.autodrain();
+          activeDrain = drain;
+          await drain.promise();
+          activeDrain = undefined;
+          activeEntry = undefined;
           continue;
         }
         const path: string = normalizeResultPath(entry.path);
@@ -145,6 +158,7 @@ export async function openSequentialArchive(
             );
           },
         };
+        activeEntry = undefined;
       }
       await completed;
       if (params.snapshot && archiveHash.digest('hex') !== params.snapshot.checksum)

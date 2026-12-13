@@ -2,6 +2,7 @@
  * Low-level API example - Granular control over job lifecycle
  */
 
+import { createHash } from 'node:crypto';
 import Knowhere, { type PollProgress, type UploadProgress } from '@ontos-ai/knowhere-sdk';
 
 async function main() {
@@ -43,6 +44,21 @@ async function main() {
       },
     });
     console.log(`✅ Processing complete: ${jobResult.status}`);
+
+    // Pass --manifest-only to hash the manifest without retaining the archive.
+    if (process.argv.includes('--manifest-only')) {
+      const digest = createHash('sha256');
+      let foundManifest: boolean = false;
+      for await (const { bytes } of client.jobs.streamResult(jobResult, {
+        paths: ['manifest.json'],
+      })) {
+        foundManifest = true;
+        digest.update(bytes);
+      }
+      if (!foundManifest) throw new Error('Missing manifest.json');
+      console.log('Manifest SHA-256', digest.digest('hex'));
+      return;
+    }
 
     // Step 4: Load results
     console.log('\n4️⃣  Loading results...');

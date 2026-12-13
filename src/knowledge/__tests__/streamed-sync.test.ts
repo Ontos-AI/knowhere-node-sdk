@@ -247,12 +247,13 @@ afterEach(() => {
 describe('streamed job results', () => {
   const url = 'https://archive.example/result.zip';
 
-  it('reads only the requested entry without downloading a large image', async () => {
+  it('skips large unselected images even when their normalized paths repeat', async () => {
     const fixture = await createFixture({
       uncompressed: true,
       entries: {
         'manifest.json': '{"processing":{"page_count":220}}',
         'images/page.png': new Uint8Array(2 * 1024 * 1024),
+        './images/page.png': new Uint8Array(2 * 1024 * 1024),
       },
     });
     const client = new Knowhere({ apiKey: 'test-key' });
@@ -325,6 +326,33 @@ describe('streamed job results', () => {
     );
     expect(lookup).not.toHaveBeenCalled();
   });
+
+  it.each(['abort', 'truncate', 'disconnect'] as const)(
+    'settles a pending sequential read on %s',
+    async (failure): Promise<void> => {
+      const { archive } = await createFixture({
+        uncompressed: true,
+        entries: { 'full.md': new Uint8Array(128 * 1024) },
+      });
+      const headers = { 'content-length': String(archive.length) };
+      const stream = new TransformStream<Uint8Array, Uint8Array>();
+      const writer = stream.writable.getWriter();
+      vi.mocked(fetch)
+        .mockResolvedValueOnce(new Response(null, { headers }))
+        .mockResolvedValueOnce(new Response(stream.readable, { headers }));
+      const controller = new AbortController();
+      const client = new Knowhere({ apiKey: 'test-key' });
+      const result = client.jobs.streamResult(url, { signal: controller.signal });
+      const first = result.next();
+      await writer.write(archive.slice(0, 8192));
+      expect(await first).toMatchObject({ done: false, value: { path: 'full.md' } });
+      const pending = expect(result.next()).rejects.toThrow();
+      if (failure === 'abort') controller.abort();
+      else if (failure === 'truncate') await writer.close();
+      else await writer.abort(new Error('connection lost'));
+      await pending;
+    },
+  );
 
   it('does not concatenate different entries with the same normalized path', async () => {
     await createFixture({
