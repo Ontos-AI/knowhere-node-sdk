@@ -8,3 +8,4 @@ export * from './api-errors.js';
 export * from './job-errors.js';
 
 export { ParsedDocumentArchiveError } from './parsed-document-archive-error.js';
+export { ParsedDocumentVerificationError } from './parsed-document-verification-error.js';

@@ -3,6 +3,10 @@ import { createHash, type Hash } from 'crypto';
 import type { JobSnapshot } from '../types/job.js';
 import { ValidationError } from '../errors/index.js';
 import { ArchiveCacheTransportError } from './archive-cache-transport-error.js';
+import createDownloadIdentity from './create-download-identity.js';
+import isSnapshotPath from './is-snapshot-path.js';
+import downloadArchiveStream from './download-archive-stream.js';
+import verifyRangeArchive from './verify-range-archive.js';
 import createArchiveEntry from './create-archive-entry.js';
 import { prepareCachedArchive } from './parsed-document-archive-cache.js';
 import {
@@ -199,12 +203,15 @@ export async function syncRemoteResultArchive(
       if (committed) {
         if (source.verifyArchiveChecksum) {
           await source.verifyArchiveChecksum(previous.archiveEntryHashes ?? []);
+          if (params.retainResultArchive && !source.isCached)
+            await retainArchive(transferParams, source.downloadIdentity).catch(
+              (): void => undefined,
+            );
         } else {
-          await verifyArchiveChecksum(
-            params,
-            source.downloadIdentity,
+          await verifySequentialCheckpoint(
+            transferParams,
+            source,
             previous.archiveEntryHashes ?? [],
-            params.retainResultArchive,
           );
         }
         return {
@@ -264,9 +271,7 @@ export async function syncRemoteResultArchive(
     await drainEntries();
     await flushProgress(true);
     await validateRequiredObjects(params, paths);
-    if (params.snapshot && source.canSkipEntries)
-      if (source.verifyArchiveChecksum) await source.verifyArchiveChecksum(entryHashes);
-      else await verifyArchiveChecksum(params, source.downloadIdentity, entryHashes);
+    await source.verifyArchiveChecksum?.(entryHashes);
     await params.verifyRevision?.();
     signal.throwIfAborted();
     const commit: ParsedDocumentCommit = {
@@ -598,7 +603,9 @@ export async function openArchiveTransport(
       }
     },
   };
-  const reader = new ZipReader(new AbortableHttpRangeReader(resultUrl, options, rangeController), {
+  const checksum: string | undefined = params.snapshot?.checksum;
+  const ranges = new AbortableHttpRangeReader(resultUrl, options, rangeController);
+  const reader = new ZipReader(ranges, {
     useWebWorkers: false,
     checkCrc32: true,
   });
@@ -630,15 +637,20 @@ export async function openArchiveTransport(
       archiveCacheBypassed,
       isCached: prepared?.isCached,
       verifyArchiveChecksum:
-        prepared?.isCached && 'storage' in params
-          ? (entryHashes: readonly string[]): Promise<void> =>
-              verifyArchiveChecksum(
-                { ...params, resultUrl },
-                identity,
-                entryHashes,
-                false,
-                prepared.validateResponse,
-              )
+        checksum !== undefined
+          ? (hashes: readonly string[]): Promise<void> =>
+              verifyRangeArchive({
+                ranges,
+                signal: rangeSignal,
+                hashes,
+                checksum,
+                download: () =>
+                  downloadArchiveStream(
+                    { ...params, resultUrl, signal: rangeSignal },
+                    identity,
+                    prepared?.isCached ? prepared.validateResponse : undefined,
+                  ),
+              })
           : undefined,
       canSkipEntries: previous?.archiveIdentity !== identity,
       entries: (function* (): Generator<ArchiveEntry> {
@@ -778,111 +790,65 @@ async function validateRequiredObjects(
     if (!paths.has(path)) throw new Error(`Required parsed result file missing: ${path}`);
 }
 
-async function verifyArchiveChecksum(
+async function verifySequentialCheckpoint(
   params: StreamedSyncParams,
-  identity: string,
-  expectedEntryHashes: readonly string[],
-  retainResultArchive = false,
-  validateResponse?: (response: Response) => Response,
+  source: ArchiveSource,
+  expected: readonly string[],
 ): Promise<void> {
-  const { openSequentialArchive } = await import('./sequential-parsed-document-archive.js');
-  const source: ArchiveSource = await openSequentialArchive(params, identity, validateResponse);
-  let entryIndex: number = 0;
-  const verifiedEntryHashes: Map<string, string> = new Map();
-  try {
-    for await (const entry of source.entries) {
-      const hash = createHash('sha256');
-      for await (const part of entry.read()) {
-        params.signal?.throwIfAborted();
-        hash.update(part);
-      }
-      await entry.waitForRead?.();
-      const entryHash: string = createHash('sha256')
-        .update(entry.path)
-        .update(hash.digest())
-        .digest('hex');
-      const existingHash: string | undefined = verifiedEntryHashes.get(entry.path);
-      if (existingHash !== undefined) {
-        if (existingHash !== entryHash)
-          throw new Error(`Duplicate parsed result path: ${entry.path}`);
-        continue;
-      }
-      if (expectedEntryHashes[entryIndex] !== entryHash)
-        throw new Error(
-          'Parsed snapshot archive entry changed between extraction and checksum verification.',
-        );
-      verifiedEntryHashes.set(entry.path, entryHash);
-      entryIndex += 1;
-    }
-    if (entryIndex !== expectedEntryHashes.length)
-      throw new Error('Parsed snapshot archive entry count changed during checksum verification.');
-    // The sequential source verifies SHA-256 of the very bytes it extracted.
-    // Retain those same verified compressed bytes; a new HTTP response is not proof.
-    if (retainResultArchive && source.readArchive) {
-      try {
-        await writeStream(params.storage, {
-          documentId: params.documentId,
-          revisionKey: params.revisionKey,
-          path: 'result.zip',
-          body: source.readArchive(),
-          contentType: 'application/zip',
-          signal: params.signal,
-        });
-      } catch {
-        /* Optional archive retention never invalidates a committed snapshot. */
-      }
-    }
-  } finally {
-    await source.close();
+  const seen: Map<string, string> = new Map();
+  for await (const entry of source.entries) {
+    const digest: string = await copyEntry(params, entry, true);
+    const earlier: string | undefined = seen.get(entry.path);
+    if (digest !== (earlier ?? expected[seen.size]))
+      throw new Error('Parsed snapshot archive entry changed during checksum verification.');
+    seen.set(entry.path, digest);
+  }
+  if (seen.size !== expected.length)
+    throw new Error('Parsed snapshot archive entry count changed during checksum verification.');
+  if (params.retainResultArchive && source.readArchive) {
+    await writeStream(params.storage, {
+      documentId: params.documentId,
+      revisionKey: params.revisionKey,
+      path: 'result.zip',
+      body: source.readArchive(),
+      contentType: 'application/zip',
+      signal: params.signal,
+    }).catch((): void => undefined);
   }
 }
 
 async function retainArchive(params: StreamedSyncParams, expectedIdentity: string): Promise<void> {
-  if (params.snapshot) {
-    const progress: ParsedDocumentSyncProgress | null =
-      await params.storage.readSyncProgress(params);
-    await verifyArchiveChecksum(params, expectedIdentity, progress?.archiveEntryHashes ?? [], true);
-    return;
-  }
-  const response: Response = await fetch(params.resultUrl, { signal: params.signal });
-  if (!response.ok || !response.body)
-    throw new Error(`Optional archive download failed (HTTP ${response.status}).`);
-  if (createDownloadIdentity(params.jobId, response) !== expectedIdentity) {
-    await response.body.cancel();
-    throw new Error('Optional result archive identity changed.');
-  }
+  const input: ReadableStream<Uint8Array> = await downloadArchiveStream(params, expectedIdentity);
+  // Retention is optional and runs after publication. Only finish the upload
+  // when this response has the same SHA-256 as the verified snapshot.
+  const checksum: string | undefined = params.snapshot?.checksum;
+  const hash: Hash = createHash('sha256');
+  const body: ReadableStream<Uint8Array> =
+    checksum === undefined
+      ? input
+      : input.pipeThrough(
+          new TransformStream<Uint8Array, Uint8Array>({
+            transform(chunk, controller): void {
+              hash.update(chunk);
+              controller.enqueue(chunk);
+            },
+            flush(): void {
+              if (hash.digest('hex') !== checksum)
+                throw new Error('Optional archive checksum mismatch.');
+            },
+          }),
+          { signal: params.signal },
+        );
   await writeStream(params.storage, {
     documentId: params.documentId,
     revisionKey: params.revisionKey,
     path: 'result.zip',
-    body: response.body,
+    body,
     contentType: 'application/zip',
     signal: params.signal,
   });
 }
 
-export function isSnapshotPath(path: string): boolean {
-  const normalized: string = normalizeResultPath(path.replace(/\/$/, ''));
-  return (
-    normalized !== 'result.zip' &&
-    normalized !== '.knowhere-sdk' &&
-    !normalized.startsWith('.knowhere-sdk/')
-  );
-}
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-export function createDownloadIdentity(jobId: string, response: Response): string {
-  return createHash('sha256')
-    .update(
-      JSON.stringify([
-        jobId,
-        response.headers.get('etag'),
-        response.headers.get('last-modified'),
-        response.headers.get('content-range')?.split('/').at(-1) ??
-          response.headers.get('content-length'),
-      ]),
-    )
-    .digest('hex');
 }
