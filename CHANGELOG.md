@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.1.0
+
+### Minor Changes
+
+- [#150](https://github.com/Ontos-AI/knowhere-node-sdk/pull/150) [`50a80a1`](https://github.com/Ontos-AI/knowhere-node-sdk/commit/50a80a1bb2c4e9375580688a87eb6cca11ca0c4e) Thanks [@suguanYang](https://github.com/suguanYang)! - Add `jobs.streamResult()` to read selected result files incrementally with cancellation support. Existing `jobs.load()` calls keep returning a complete parse result.
+
 ## 3.0.0
 
 ### Major Changes
