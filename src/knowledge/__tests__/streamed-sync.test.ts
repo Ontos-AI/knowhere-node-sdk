@@ -2,7 +2,7 @@ import JSZip from 'jszip';
 import { afterEach, describe, expect, it, vi, type Mock } from 'vitest';
 import type { JobResult } from '../../types/job.js';
 import type { DocumentChunkListParams, DocumentChunkListResponse } from '../../types/document.js';
-import type { Knowhere } from '../../client.js';
+import { Knowhere } from '../../client.js';
 import type {
   ParsedDocumentObject,
   ParsedDocumentStorage,
@@ -46,6 +46,7 @@ async function createFixture(
     readonly corrupt?: boolean;
     readonly corruptImage?: boolean;
     readonly descriptors?: boolean;
+    readonly uncompressed?: boolean;
     readonly extraEntries?: number;
     readonly missingMetadataAsset?: boolean;
     readonly entries?: Readonly<Record<string, string | Uint8Array>>;
@@ -90,7 +91,7 @@ async function createFixture(
     ? new Uint8Array([1, 2, 3])
     : await zip.generateAsync({
         type: 'uint8array',
-        compression: options.corruptImage ? 'STORE' : 'DEFLATE',
+        compression: options.corruptImage || options.uncompressed ? 'STORE' : 'DEFLATE',
         streamFiles: options.descriptors,
       });
   const objects = new Map<string, Uint8Array>();
@@ -241,6 +242,158 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
+});
+
+describe('streamed job results', () => {
+  const url = 'https://archive.example/result.zip';
+
+  it('skips large unselected images even when their normalized paths repeat', async () => {
+    const fixture = await createFixture({
+      uncompressed: true,
+      entries: {
+        'manifest.json': '{"processing":{"page_count":220}}',
+        'images/page.png': new Uint8Array(2 * 1024 * 1024),
+        './images/page.png': new Uint8Array(2 * 1024 * 1024),
+      },
+    });
+    const client = new Knowhere({ apiKey: 'test-key' });
+    const parts: Uint8Array[] = [];
+    for await (const part of client.jobs.streamResult(url, {
+      paths: ['manifest.json'],
+    })) {
+      expect(part.path).toBe('manifest.json');
+      parts.push(part.bytes);
+    }
+    expect(Buffer.concat(parts).toString()).toBe('{"processing":{"page_count":220}}');
+    expect(fixture.requests.every((request) => request.range !== null)).toBe(true);
+    expect(fixture.archive.byteLength).toBeGreaterThan(2_000_000);
+    const requestedBytes = fixture.requests.reduce((total, { range }) => {
+      const [, from, to] = /^bytes=(\d*)-(\d*)$/.exec(range ?? '') ?? [];
+      if (!from) return total + Number(to);
+      return total + (to ? Number(to) + 1 : fixture.archive.length) - Number(from);
+    }, 0);
+    expect(requestedBytes).toBeLessThan(fixture.archive.length / 2);
+  });
+
+  it.each([true, false])(
+    'yields chunks and preserves empty files with Range %s',
+    async (supportsRange) => {
+      await createFixture({
+        supportsRange,
+        entries: {
+          'images/skip.png': new Uint8Array(65536),
+          'full.md': 'x'.repeat(2 * 1024 * 1024),
+          'empty.md': '',
+        },
+      });
+      const client = new Knowhere({ apiKey: 'test-key' });
+      const sizes: number[] = [];
+      const paths = new Set<string>();
+      for await (const part of client.jobs.streamResult(url, { paths: ['full.md', 'empty.md'] })) {
+        paths.add(part.path);
+        if (part.path === 'full.md') sizes.push(part.bytes.length);
+        else expect(part.bytes.length).toBe(0);
+      }
+      expect([...paths]).toEqual(['full.md', 'empty.md']);
+      expect(sizes.length).toBeGreaterThan(1);
+      expect(sizes.reduce((sum, size) => sum + size, 0)).toBe(2 * 1024 * 1024);
+    },
+  );
+
+  it.each([true, false])(
+    'allows the consumer to stop reading with Range %s',
+    async (supportsRange) => {
+      await createFixture({ supportsRange });
+      const client = new Knowhere({ apiKey: 'test-key' });
+      const result = client.jobs.streamResult(url);
+      expect(await result.next()).toMatchObject({ done: false, value: { path: 'manifest.json' } });
+      expect((await result.return(undefined)).done).toBe(true);
+    },
+  );
+
+  it('respects cancellation before job lookup and while reading a file', async () => {
+    await createFixture();
+    const client = new Knowhere({ apiKey: 'test-key' });
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const result = client.jobs.streamResult(url, { signal });
+    await result.next();
+    controller.abort(new Error('stop reading'));
+    await expect(result.next()).rejects.toThrow('stop reading');
+    const lookup = vi.spyOn(client.jobs, 'get');
+    await expect(client.jobs.streamResult('job_test', { signal }).next()).rejects.toThrow(
+      'stop reading',
+    );
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it.each(['abort', 'truncate', 'disconnect'] as const)(
+    'settles a pending sequential read on %s',
+    async (failure): Promise<void> => {
+      const { archive } = await createFixture({
+        uncompressed: true,
+        entries: { 'full.md': new Uint8Array(128 * 1024) },
+      });
+      const headers = { 'content-length': String(archive.length) };
+      const stream = new TransformStream<Uint8Array, Uint8Array>();
+      const writer = stream.writable.getWriter();
+      vi.mocked(fetch)
+        .mockResolvedValueOnce(new Response(null, { headers }))
+        .mockResolvedValueOnce(new Response(stream.readable, { headers }));
+      const controller = new AbortController();
+      const client = new Knowhere({ apiKey: 'test-key' });
+      const result = client.jobs.streamResult(url, { signal: controller.signal });
+      const first = result.next();
+      await writer.write(archive.slice(0, 8192));
+      expect(await first).toMatchObject({ done: false, value: { path: 'full.md' } });
+      const pending = expect(result.next()).rejects.toThrow();
+      if (failure === 'abort') controller.abort();
+      else if (failure === 'truncate') await writer.close();
+      else await writer.abort(new Error('connection lost'));
+      await pending;
+    },
+  );
+
+  it('does not concatenate different entries with the same normalized path', async () => {
+    await createFixture({
+      supportsRange: false,
+      entries: { 'full.md': 'one', './full.md': 'two' },
+    });
+    const client = new Knowhere({ apiKey: 'test-key' });
+    const result = client.jobs.streamResult(url);
+    expect((await result.next()).done).toBe(false);
+    await expect(result.next()).rejects.toThrow('Duplicate parsed result path');
+  });
+
+  it('looks up a job only when the consumer starts reading and passes its signal', async () => {
+    await createFixture();
+    const client = new Knowhere({ apiKey: 'test-key' });
+    const lookup = vi.spyOn(client.jobs, 'get').mockResolvedValue({
+      jobId: 'job_test',
+      status: 'done',
+      sourceType: 'file',
+      createdAt: new Date(0),
+      resultUrl: url,
+      isTerminal: true,
+      isDone: true,
+      isFailed: false,
+    });
+    const signal = new AbortController().signal;
+    const result = client.jobs.streamResult('job_test', { signal });
+    expect(lookup).not.toHaveBeenCalled();
+    expect((await result.next()).done).toBe(false);
+    expect(lookup).toHaveBeenCalledWith('job_test', { signal });
+    await result.return();
+  });
+
+  it('rejects a corrupt result before iteration completes', async () => {
+    await createFixture({ corruptImage: true });
+    const client = new Knowhere({ apiKey: 'test-key' });
+    const consume = async (): Promise<void> => {
+      for await (const part of client.jobs.streamResult(url)) expect(part.bytes).toBeDefined();
+    };
+    await expect(consume()).rejects.toThrow();
+  });
 });
 
 describe('streamed remote parsed document sync', () => {

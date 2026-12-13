@@ -273,6 +273,28 @@ const jobResult = await client.jobs.wait(job.jobId, {
 const result = await client.jobs.load(jobResult);
 ```
 
+### Read large results incrementally
+
+`jobs.load()` builds a complete parse result in memory. To process large files,
+use `jobs.streamResult()` with a completed job, a job ID, or a signed result URL.
+Await each write to keep the consumer from accumulating chunks.
+
+```typescript
+for await (const { path, bytes } of client.jobs.streamResult(jobResult, {
+  paths: ['manifest.json', 'full.md'],
+  signal: controller.signal,
+})) {
+  await sink.write(path, bytes)
+}
+```
+
+Each chunk contains raw file bytes. Omit `paths` to iterate over all published
+files. Missing paths yield nothing and an empty file yields one empty chunk.
+Servers with HTTP Range support allow the reader to skip unrelated files.
+Otherwise the reader streams the archive sequentially and uses temporary disk
+space to verify its directory. Publish output only after iteration completes
+successfully. Breaking out of the loop stops the reader and releases resources.
+
 ### Retrieval and Document Lifecycle
 
 Published documents are queryable through the retrieval API after a job

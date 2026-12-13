@@ -1,5 +1,5 @@
 import { createHash } from 'crypto';
-import { Readable, Transform } from 'stream';
+import { addAbortSignal, Readable, Transform } from 'stream';
 import { pipeline } from 'stream/promises';
 import { mkdtemp, open, rm, type FileHandle } from 'fs/promises';
 import { tmpdir } from 'os';
@@ -15,7 +15,7 @@ import {
   createDownloadIdentity,
   type ArchiveSource,
   type ArchiveEntry,
-  type StreamedSyncParams,
+  type ArchiveReadParams,
 } from './streamed-parsed-document-sync.js';
 
 interface SequentialEntryChecksum {
@@ -24,7 +24,7 @@ interface SequentialEntryChecksum {
 }
 
 export async function openSequentialArchive(
-  params: StreamedSyncParams,
+  params: ArchiveReadParams,
   identity: string,
   validateResponse?: (response: Response) => Response,
 ): Promise<ArchiveSource> {
@@ -79,9 +79,13 @@ export async function openSequentialArchive(
       );
     },
   });
+  // unzipper emits a separate stream per entry. Destroying the parser alone
+  // leaves a consumer waiting forever for the rest of a truncated entry.
+  const entryFailure = new AbortController();
+  const failEntry = (error: Error): void => entryFailure.abort(error);
+  parser.on('error', failEntry);
   const completed: Promise<void> = pipeline(input, spool, parser, { signal: params.signal });
-  // A bounded return or storage failure destroys this pipeline in close().
-  void completed.catch((): void => undefined);
+  void completed.catch(failEntry);
   return {
     identity,
     downloadIdentity: identity,
@@ -107,7 +111,7 @@ export async function openSequentialArchive(
       for await (const value of parser) {
         const entry: SequentialEntry = value as SequentialEntry;
         if (entry.type === 'Directory' || !isSnapshotPath(entry.path)) {
-          await entry.autodrain().promise();
+          await addAbortSignal(entryFailure.signal, entry.autodrain()).promise();
           continue;
         }
         const path: string = normalizeResultPath(entry.path);
@@ -122,7 +126,13 @@ export async function openSequentialArchive(
           read: (): ReadableStream<Uint8Array> => {
             let checksum: number = 0;
             let size: number = 0;
-            return (Readable.toWeb(entry) as ReadableStream<Uint8Array>).pipeThrough(
+            // The Web stream counts chunks by default. Do not reuse a byte-based
+            // Node high-water mark as the number of queued decompressed chunks.
+            return (
+              Readable.toWeb(entry, {
+                strategy: { highWaterMark: 1 },
+              }) as ReadableStream<Uint8Array>
+            ).pipeThrough(
               new TransformStream<Uint8Array, Uint8Array>({
                 transform(chunk, controller): void {
                   checksum = crc32(chunk, checksum);
@@ -136,6 +146,7 @@ export async function openSequentialArchive(
                   decodedEntryCount += 1;
                 },
               }),
+              { signal: entryFailure.signal },
             );
           },
         };

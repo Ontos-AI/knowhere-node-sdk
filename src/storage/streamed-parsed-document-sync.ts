@@ -524,10 +524,16 @@ class AbortableHttpRangeReader extends HttpRangeReader {
   }
 }
 
-async function openArchiveTransport(
-  params: StreamedSyncParams,
+export type ArchiveReadParams = Pick<
+  StreamedSyncParams,
+  'jobId' | 'resultUrl' | 'signal' | 'snapshot'
+>;
+
+export async function openArchiveTransport(
+  params: StreamedSyncParams | ArchiveReadParams,
   previous: ParsedDocumentSyncProgress | null,
   prepared: Awaited<ReturnType<typeof prepareCachedArchive>> | undefined,
+  selectedPaths?: ReadonlySet<string>,
 ): Promise<ArchiveSource> {
   const resultUrl: string = prepared?.resultUrl ?? params.resultUrl;
   const archiveCacheBypassed: boolean | undefined =
@@ -614,8 +620,11 @@ async function openArchiveTransport(
         ),
       )
       .digest('hex');
+    // Deduplication compares decoded bytes. Only fetch bodies the reader requested.
     const canonicalFiles: readonly FileEntry[] = await deduplicateArchiveEntries(
-      files,
+      selectedPaths
+        ? files.filter((file) => selectedPaths.has(normalizeResultPath(file.filename)))
+        : files,
       rangeSignal,
     );
     return {
@@ -624,16 +633,17 @@ async function openArchiveTransport(
       downloadIdentity: identity,
       archiveCacheBypassed,
       isCached: prepared?.isCached,
-      verifyArchiveChecksum: prepared?.isCached
-        ? (entryHashes: readonly string[]): Promise<void> =>
-            verifyArchiveChecksum(
-              { ...params, resultUrl },
-              identity,
-              entryHashes,
-              false,
-              prepared.validateResponse,
-            )
-        : undefined,
+      verifyArchiveChecksum:
+        prepared?.isCached && 'storage' in params
+          ? (entryHashes: readonly string[]): Promise<void> =>
+              verifyArchiveChecksum(
+                { ...params, resultUrl },
+                identity,
+                entryHashes,
+                false,
+                prepared.validateResponse,
+              )
+          : undefined,
       canSkipEntries: previous?.archiveIdentity !== identity,
       entries: (function* (): Generator<ArchiveEntry> {
         for (const entry of canonicalFiles) {

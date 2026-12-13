@@ -69,6 +69,8 @@ export type {
   UploadParams,
   WaitOptions,
   LoadOptions,
+  StreamResultOptions,
+  ResultFileChunk,
   ParseParams,
   UploadProgress,
   PollProgress,

@@ -169,6 +169,18 @@ export interface LoadOptions {
   verifyChecksum?: boolean;
 }
 
+export interface StreamResultOptions {
+  /** Exact archive paths. Omit to read every published file in archive order. */
+  readonly paths?: readonly string[];
+  readonly signal?: AbortSignal;
+}
+
+/** One piece of a file. Consecutive pieces with the same path belong to that file. */
+export interface ResultFileChunk {
+  readonly path: string;
+  readonly bytes: Uint8Array;
+}
+
 /**
  * High-level parse parameters
  */
