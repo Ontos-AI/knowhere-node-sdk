@@ -2,7 +2,14 @@ import type { ReadableStreamReadResult } from 'node:stream/web';
 import { createHash } from 'crypto';
 import JSZip from 'jszip';
 import { randomBytes } from 'node:crypto';
-import { ZipReader, configure, type FileEntry } from '@zip.js/zip.js';
+import {
+  ZipReader,
+  ZipWriter,
+  TextReader,
+  Uint8ArrayWriter,
+  configure,
+  type FileEntry,
+} from '@zip.js/zip.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Knowledge } from '../../knowledge/knowledge.js';
 import type { KnowledgeSyncParsedDocumentResponse } from '../../knowledge/types.js';
@@ -36,6 +43,7 @@ interface Fixture {
 
 async function createFixture(
   options: {
+    readonly archive?: Uint8Array;
     readonly entropyBytes?: number;
     readonly fileCount?: number;
     readonly largeEntries?: boolean;
@@ -68,10 +76,12 @@ async function createFixture(
       options.duplicateEntry === 'identical' ? 'original-image' : 'modified-image',
     );
   }
-  const archive: Uint8Array = await zip.generateAsync({
-    type: 'uint8array',
-    compression: 'DEFLATE',
-  });
+  const archive: Uint8Array =
+    options.archive ??
+    (await zip.generateAsync({
+      type: 'uint8array',
+      compression: 'DEFLATE',
+    }));
   if (options.duplicateEntry) {
     const buffer: Buffer = Buffer.from(archive.buffer, archive.byteOffset, archive.byteLength);
     const originalName: Buffer = Buffer.from('images/other.png');
@@ -247,6 +257,81 @@ describe('bounded parsed archive concurrency', () => {
       await expect(synchronize()).resolves.toMatchObject({ completed: true });
     },
   );
+
+  it.each([
+    { sequential: false, hasPrefix: false },
+    { sequential: true, hasPrefix: false },
+    { sequential: true, hasPrefix: true },
+  ])(
+    'resumes and verifies ZIP64 descriptors with sequential=$sequential and prefix=$hasPrefix',
+    async ({ sequential, hasPrefix }): Promise<void> => {
+      const writer = new ZipWriter(new Uint8ArrayWriter(), {
+        zip64: true,
+        dataDescriptor: true,
+        dataDescriptorSignature: true,
+        useWebWorkers: false,
+      });
+      if (hasPrefix)
+        await writer.add('prefix.txt', new TextReader('first'), {
+          dataDescriptor: false,
+          zip64: false,
+        });
+      await writer.add('source.pdf', new TextReader('x'.repeat(634)));
+      await writer.add('manifest.json', new TextReader('{"job_id":"job"}'));
+      await writer.add('chunks.json', new TextReader('[]'));
+      const archive: Uint8Array = await writer.close();
+      const fixture: Fixture = await createFixture({ archive, sequential });
+      const checksum: string = createHash('sha256').update(archive).digest('hex');
+      const synchronize = (): Promise<KnowledgeSyncParsedDocumentResponse> =>
+        syncRemoteResultArchive({
+          documentId: 'document',
+          revisionKey: 'snapshot',
+          jobId: 'job',
+          resultUrl: 'https://archive.example/result.zip',
+          storage: fixture.storage,
+          retainResultArchive: true,
+          limits: { maxEntriesPerSync: 2 },
+          snapshot: {
+            snapshotId: 'snapshot',
+            stage: 'final',
+            jobId: 'job',
+            jobResultId: 'result',
+            documentId: 'document',
+            checksum,
+            resultUrl: 'https://archive.example/result.zip',
+            resultUrlExpiresAt: new Date('2030-01-01'),
+          },
+        });
+      await expect(synchronize()).resolves.toMatchObject({ completed: false });
+      expect(fixture.objects.has('.knowhere-sdk/commit.json')).toBe(false);
+      await expect(synchronize()).resolves.toMatchObject({ completed: true });
+      if (hasPrefix)
+        expect(fixture.finished.filter((path) => path === 'prefix.txt')).toHaveLength(1);
+      expect(fixture.progress.at(-1)?.status).toBe('completed');
+      expect(fixture.objects.has('.knowhere-sdk/commit.json')).toBe(true);
+      expect(fixture.objects.get('source.pdf')?.length).toBe(634);
+      expect(fixture.objects.get('result.zip')).toEqual(Buffer.from(archive));
+    },
+  );
+
+  it('rejects corrupt ZIP64 entries when the origin ignores Range', async (): Promise<void> => {
+    const writer = new ZipWriter(new Uint8ArrayWriter(), {
+      zip64: true,
+      dataDescriptor: true,
+      dataDescriptorSignature: true,
+      useWebWorkers: false,
+    });
+    await writer.add('manifest.json', new TextReader('{"job_id":"job"}'));
+    await writer.add('chunks.json', new TextReader('[]'));
+    const archive: Buffer = Buffer.from(await writer.close());
+    const directory: number = archive.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+    expect(directory).toBeGreaterThan(0);
+    // Change only the first central directory CRC, preserving the compressed payload.
+    archive.writeUInt32LE(0, directory + 16);
+    const fixture: Fixture = await createFixture({ archive, sequential: true });
+    await expect(fixture.sync()).rejects.toThrow();
+    expect(fixture.objects.has('.knowhere-sdk/commit.json')).toBe(false);
+  });
 
   it('continues across byte-identical duplicate archive resources', async () => {
     const fixture: Fixture = await createFixture({ fileCount: 0, duplicateEntry: 'identical' });

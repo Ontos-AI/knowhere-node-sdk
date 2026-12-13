@@ -9,6 +9,7 @@ import { ZipReader, Reader, type FileEntry } from '@zip.js/zip.js';
 import Parse from 'unzipper/lib/parse.js';
 import type { Entry as SequentialEntry } from 'unzipper';
 import { ParsedDocumentArchiveError } from '../errors/parsed-document-archive-error.js';
+import createArchiveEntry from './create-archive-entry.js';
 import { normalizeResultPath } from './parsed-document-storage.js';
 import {
   isSnapshotPath,
@@ -60,7 +61,7 @@ export async function openSequentialArchive(
   const input: Readable = Readable.fromWeb(body);
   const parser = Parse({ forceStream: true });
   const checksums: Map<string, SequentialEntryChecksum[]> = new Map();
-  let decodedEntryCount: number = 0;
+  const producers = new Set<Promise<void>>();
   let archiveSize: number = 0;
   const archiveHash = createHash('sha256');
   // unzipper extracts sequentially, but does not verify CRCs. Spool compressed bytes to disk
@@ -84,8 +85,13 @@ export async function openSequentialArchive(
   const entryFailure = new AbortController();
   const failEntry = (error: Error): void => entryFailure.abort(error);
   parser.on('error', failEntry);
-  const completed: Promise<void> = pipeline(input, spool, parser, { signal: params.signal });
-  void completed.catch(failEntry);
+  // The spool must keep receiving bytes when a deferred size requires the ZIP directory.
+  spool.pipe(parser);
+  const completed: Promise<void> = pipeline(input, spool, { signal: params.signal });
+  void completed.catch((error: Error): void => {
+    failEntry(error);
+    parser.destroy(error);
+  });
   return {
     identity,
     downloadIdentity: identity,
@@ -108,8 +114,18 @@ export async function openSequentialArchive(
       });
     },
     entries: (async function* (): AsyncGenerator<ArchiveEntry> {
+      let needsDirectory: boolean = false;
       for await (const value of parser) {
         const entry: SequentialEntry = value as SequentialEntry;
+        // A streamed ZIP64 descriptor holds two 64-bit sizes. The sequential
+        // decoder consumes only 32-bit sizes and can mistake payload bytes for
+        // signatures. Use the existing disk copy for this entry and its suffix.
+        if ((entry.vars.flags & 0x08) !== 0 && entry.extra.compressedSize !== undefined) {
+          needsDirectory = true;
+          spool.unpipe(parser);
+          spool.resume();
+          break;
+        }
         if (entry.type === 'Directory' || !isSnapshotPath(entry.path)) {
           await addAbortSignal(entryFailure.signal, entry.autodrain()).promise();
           continue;
@@ -143,7 +159,6 @@ export async function openSequentialArchive(
                   const entries: SequentialEntryChecksum[] = checksums.get(path) ?? [];
                   entries.push({ checksum, size });
                   checksums.set(path, entries);
-                  decodedEntryCount += 1;
                 },
               }),
               { signal: entryFailure.signal },
@@ -161,8 +176,7 @@ export async function openSequentialArchive(
         const files = (await reader.getEntries()).filter(
           (entry): entry is FileEntry => !entry.directory && isSnapshotPath(entry.filename),
         );
-        if (files.length !== decodedEntryCount)
-          throw new Error('Parsed result ZIP directory does not match sequential entries.');
+        params.signal?.throwIfAborted();
         for (const entry of files) {
           const candidates: SequentialEntryChecksum[] | undefined = checksums.get(
             normalizeResultPath(entry.filename),
@@ -172,11 +186,18 @@ export async function openSequentialArchive(
               (actual: SequentialEntryChecksum): boolean =>
                 actual.checksum === entry.signature && actual.size === entry.uncompressedSize,
             ) ?? -1;
-          if (index < 0)
+          if (index >= 0) {
+            candidates?.splice(index, 1);
+            continue;
+          }
+          if (!needsDirectory)
             throw new Error(`Invalid parsed result ZIP checksum or size: ${entry.filename}`);
-          candidates?.splice(index, 1);
+          yield createArchiveEntry(entry, params.signal, producers);
         }
+        if ([...checksums.values()].some((entries) => entries.length > 0))
+          throw new Error('Parsed result ZIP directory does not match sequential entries.');
       } finally {
+        await Promise.all(producers);
         await reader.close();
       }
     })(),

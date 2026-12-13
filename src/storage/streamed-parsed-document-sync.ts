@@ -3,6 +3,7 @@ import { createHash, type Hash } from 'crypto';
 import type { JobSnapshot } from '../types/job.js';
 import { ValidationError } from '../errors/index.js';
 import { ArchiveCacheTransportError } from './archive-cache-transport-error.js';
+import createArchiveEntry from './create-archive-entry.js';
 import { prepareCachedArchive } from './parsed-document-archive-cache.js';
 import {
   HttpRangeReader,
@@ -32,11 +33,6 @@ export interface ArchiveEntry {
   readonly contentLength?: number;
   readonly read: () => ReadableStream<Uint8Array>;
   readonly waitForRead?: () => Promise<void>;
-}
-
-interface RangeEntryRead {
-  readonly body: ReadableStream<Uint8Array>;
-  readonly completed: Promise<void>;
 }
 
 export interface ArchiveSource {
@@ -647,16 +643,7 @@ export async function openArchiveTransport(
       canSkipEntries: previous?.archiveIdentity !== identity,
       entries: (function* (): Generator<ArchiveEntry> {
         for (const entry of canonicalFiles) {
-          let entryRead: RangeEntryRead | undefined;
-          yield {
-            path: normalizeResultPath(entry.filename),
-            contentLength: entry.uncompressedSize,
-            read: (): ReadableStream<Uint8Array> => {
-              entryRead = readRangeEntry(entry, rangeSignal, producers);
-              return entryRead.body;
-            },
-            waitForRead: (): Promise<void> => entryRead?.completed ?? Promise.resolve(),
-          };
+          yield createArchiveEntry(entry, rangeSignal, producers);
         }
       })(),
       close: async (): Promise<void> => {
@@ -712,40 +699,6 @@ async function deduplicateArchiveEntries(
       throw new Error(`Duplicate parsed result path: ${path}`);
   }
   return [...canonical.values()];
-}
-
-function readRangeEntry(
-  entry: FileEntry,
-  signal: AbortSignal | undefined,
-  producers: Set<Promise<void>>,
-): RangeEntryRead {
-  let streamController: TransformStreamDefaultController<Uint8Array> | undefined;
-  const stream = new TransformStream<Uint8Array, Uint8Array>({
-    start(controller): void {
-      streamController = controller;
-    },
-  });
-  // Interrupt the owned output even when decoder cleanup still holds its writable lock.
-  const cancelOutput = (): void => {
-    streamController?.error(signal?.reason);
-  };
-  signal?.addEventListener('abort', cancelOutput, { once: true });
-  if (signal?.aborted) cancelOutput();
-  // The producer and sink run together. The TransformStream applies sink backpressure.
-  const completed: Promise<void> = entry
-    .getData(stream.writable, { signal, checkCrc32: true, useWebWorkers: false })
-    .then((): void => undefined);
-  const producer: Promise<void> = completed
-    .catch((error: unknown): void => {
-      // Controller errors reach the sink even while zip.js owns the writable lock.
-      streamController?.error(error);
-    })
-    .finally((): void => {
-      signal?.removeEventListener('abort', cancelOutput);
-      producers.delete(producer);
-    });
-  producers.add(producer);
-  return { body: stream.readable, completed };
 }
 
 async function writeStream(
@@ -843,6 +796,7 @@ async function verifyArchiveChecksum(
         params.signal?.throwIfAborted();
         hash.update(part);
       }
+      await entry.waitForRead?.();
       const entryHash: string = createHash('sha256')
         .update(entry.path)
         .update(hash.digest())

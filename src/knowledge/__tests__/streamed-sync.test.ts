@@ -598,7 +598,9 @@ describe('streamed remote parsed document sync', () => {
 
   it('reports unavailable temporary disk as a typed error without committing', async () => {
     const fixture = await createFixture({ supportsRange: false });
-    vi.stubEnv('TMPDIR', '/nonexistent-knowhere-sdk-test-directory');
+    // Node resolves the temporary directory from TEMP or TMP on Windows.
+    for (const variable of ['TMPDIR', 'TEMP', 'TMP'])
+      vi.stubEnv(variable, '/nonexistent-knowhere-sdk-test-directory');
     await expect(
       fixture.knowledge.syncParsedDocument({ documentId: 'doc_test' }),
     ).rejects.toMatchObject({ name: 'ParsedDocumentArchiveError', code: 'ARCHIVE_SPOOL_FAILED' });
