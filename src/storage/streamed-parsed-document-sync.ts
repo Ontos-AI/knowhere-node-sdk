@@ -524,8 +524,13 @@ class AbortableHttpRangeReader extends HttpRangeReader {
   }
 }
 
-async function openArchiveTransport(
-  params: StreamedSyncParams,
+export type ArchiveReadParams = Pick<
+  StreamedSyncParams,
+  'jobId' | 'resultUrl' | 'signal' | 'snapshot'
+>;
+
+export async function openArchiveTransport(
+  params: StreamedSyncParams | ArchiveReadParams,
   previous: ParsedDocumentSyncProgress | null,
   prepared: Awaited<ReturnType<typeof prepareCachedArchive>> | undefined,
 ): Promise<ArchiveSource> {
@@ -624,16 +629,17 @@ async function openArchiveTransport(
       downloadIdentity: identity,
       archiveCacheBypassed,
       isCached: prepared?.isCached,
-      verifyArchiveChecksum: prepared?.isCached
-        ? (entryHashes: readonly string[]): Promise<void> =>
-            verifyArchiveChecksum(
-              { ...params, resultUrl },
-              identity,
-              entryHashes,
-              false,
-              prepared.validateResponse,
-            )
-        : undefined,
+      verifyArchiveChecksum:
+        prepared?.isCached && 'storage' in params
+          ? (entryHashes: readonly string[]): Promise<void> =>
+              verifyArchiveChecksum(
+                { ...params, resultUrl },
+                identity,
+                entryHashes,
+                false,
+                prepared.validateResponse,
+              )
+          : undefined,
       canSkipEntries: previous?.archiveIdentity !== identity,
       entries: (function* (): Generator<ArchiveEntry> {
         for (const entry of canonicalFiles) {

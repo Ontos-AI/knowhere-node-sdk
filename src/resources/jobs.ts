@@ -6,7 +6,14 @@ import type {
   JobSnapshotObjectAccess,
   JobSnapshotObjectAccessBatch,
 } from '../types/job.js';
-import type { CreateJobParams, UploadParams, WaitOptions, LoadOptions } from '../types/params.js';
+import type {
+  CreateJobParams,
+  UploadParams,
+  WaitOptions,
+  LoadOptions,
+  ResultFileChunk,
+  StreamResultOptions,
+} from '../types/params.js';
 import type { ParseResult } from '../types/result.js';
 import {
   mergeDocumentMetadataDefaults,
@@ -141,24 +148,32 @@ export class Jobs extends BaseResource {
   }
 
   /**
-   * Load parse result from completed job
+   * Materialize a complete parse result in memory. Use streamResult for large results.
    */
   async load(jobResultOrIdOrUrl: JobResult | string, options?: LoadOptions): Promise<ParseResult> {
     const jobResult = await this.resolveLoadJobResult(jobResultOrIdOrUrl);
-
-    // Check if job is done
-    if (!jobResult.isDone) {
-      throw new Error(`Job ${jobResult.jobId} is not done yet (status: ${jobResult.status})`);
-    }
-
-    // Check if result URL is available
-    if (!jobResult.resultUrl) {
-      throw new NotFoundError('Result URL not available');
-    }
-
-    // Parse result
-    const result = await parseResult(this.httpClient, jobResult.resultUrl, options);
+    const result = await parseResult(this.httpClient, this.getResultUrl(jobResult), options);
     return enrichParseResult(result, jobResult);
+  }
+
+  /** Consume files incrementally. Only treat the result as complete after iteration succeeds. */
+  async *streamResult(
+    jobResultOrIdOrUrl: JobResult | string,
+    options: StreamResultOptions = {},
+  ): AsyncGenerator<ResultFileChunk, void> {
+    options.signal?.throwIfAborted();
+    const job = await this.resolveLoadJobResult(jobResultOrIdOrUrl, options.signal);
+    const resultUrl = this.getResultUrl(job);
+    const { streamResultFiles } = await import('../storage/stream-result-files.js');
+    yield* streamResultFiles(job.jobId, resultUrl, options);
+  }
+
+  private getResultUrl(job: JobResult): string {
+    if (!job.isDone) {
+      throw new Error(`Job ${job.jobId} is not done yet (status: ${job.status})`);
+    }
+    if (!job.resultUrl) throw new NotFoundError('Result URL not available');
+    return job.resultUrl;
   }
 
   private isHttpUrl(value: string): boolean {
@@ -193,7 +208,10 @@ export class Jobs extends BaseResource {
     );
   }
 
-  private async resolveLoadJobResult(jobResultOrIdOrUrl: JobResult | string): Promise<JobResult> {
+  private async resolveLoadJobResult(
+    jobResultOrIdOrUrl: JobResult | string,
+    signal?: AbortSignal,
+  ): Promise<JobResult> {
     if (typeof jobResultOrIdOrUrl !== 'string') {
       enrichJobResult(jobResultOrIdOrUrl);
       return jobResultOrIdOrUrl;
@@ -213,6 +231,6 @@ export class Jobs extends BaseResource {
       };
     }
 
-    return this.get(jobResultOrIdOrUrl);
+    return signal ? this.get(jobResultOrIdOrUrl, { signal }) : this.get(jobResultOrIdOrUrl);
   }
 }

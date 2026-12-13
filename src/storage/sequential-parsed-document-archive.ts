@@ -15,7 +15,7 @@ import {
   createDownloadIdentity,
   type ArchiveSource,
   type ArchiveEntry,
-  type StreamedSyncParams,
+  type ArchiveReadParams,
 } from './streamed-parsed-document-sync.js';
 
 interface SequentialEntryChecksum {
@@ -24,7 +24,7 @@ interface SequentialEntryChecksum {
 }
 
 export async function openSequentialArchive(
-  params: StreamedSyncParams,
+  params: ArchiveReadParams,
   identity: string,
   validateResponse?: (response: Response) => Response,
 ): Promise<ArchiveSource> {
@@ -122,7 +122,13 @@ export async function openSequentialArchive(
           read: (): ReadableStream<Uint8Array> => {
             let checksum: number = 0;
             let size: number = 0;
-            return (Readable.toWeb(entry) as ReadableStream<Uint8Array>).pipeThrough(
+            // The Web stream counts chunks by default. Do not reuse a byte-based
+            // Node high-water mark as the number of queued decompressed chunks.
+            return (
+              Readable.toWeb(entry, {
+                strategy: { highWaterMark: 1 },
+              }) as ReadableStream<Uint8Array>
+            ).pipeThrough(
               new TransformStream<Uint8Array, Uint8Array>({
                 transform(chunk, controller): void {
                   checksum = crc32(chunk, checksum);
