@@ -11,7 +11,10 @@ export default async function downloadArchiveStream(
     headers: validateResponse ? { Range: 'bytes=0-' } : undefined,
   });
   try {
-    if (!response.ok) throw new Error(`Parsed result download failed (HTTP ${response.status}).`);
+    if (!response.ok)
+      throw Object.assign(new Error(`Parsed result download failed (HTTP ${response.status}).`), {
+        status: response.status,
+      });
     const validated: Response = validateResponse ? validateResponse(response) : response;
     if (!validateResponse && createDownloadIdentity(params.jobId, validated) !== identity)
       throw new Error('Parsed result archive identity changed before sequential download.');

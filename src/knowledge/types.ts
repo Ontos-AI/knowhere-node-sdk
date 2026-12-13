@@ -129,6 +129,15 @@ export interface KnowledgeSyncParsedDocumentParams extends KnowledgeDocumentRefe
 }
 
 export interface KnowledgeSyncParsedDocumentResponse {
+  /** Optional ZIP copy after commit. Bytes read are not an acknowledgement from storage. */
+  readonly archiveRetention?: {
+    readonly outcome: 'stored' | 'segment_deadline' | 'cancelled' | 'failed';
+    readonly stage: 'download' | 'transfer' | 'checksum' | 'finalize';
+    readonly bytesRead: number;
+    readonly durationMs: number;
+    readonly remainingMsAtStart: number;
+    readonly httpStatus?: number;
+  };
   /** Selected immutable descriptor; reuse revisionKey for each segmented continuation. */
   readonly snapshot?: JobSnapshot;
   documentId: string;

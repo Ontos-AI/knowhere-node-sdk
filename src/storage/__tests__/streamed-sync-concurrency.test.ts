@@ -238,6 +238,7 @@ function synchronizePinned(
     storage: fixture.storage,
     signal,
     retainResultArchive: true,
+    limits: { archiveSyncDeadlineMs: 60_000 },
     snapshot: {
       snapshotId: 'snapshot',
       stage: 'final',
@@ -263,11 +264,61 @@ describe('verification from a Range directory', () => {
     fixture.objects.delete('.knowhere-sdk/commit.json');
     fixture.objects.delete('result.zip');
     fixture.started.length = 0;
-    await expect(synchronizePinned(fixture)).resolves.toMatchObject({ completed: true });
+    await expect(synchronizePinned(fixture)).resolves.toMatchObject({
+      completed: true,
+      archiveRetention: { outcome: 'stored', bytesRead: fixture.archive.byteLength },
+    });
     expect(fixture.started).toEqual(['result.zip']);
     expect(fixture.objects.has('.knowhere-sdk/commit.json')).toBe(true);
     expect(Buffer.compare(fixture.objects.get('result.zip')!, fixture.archive)).toBe(0);
     expect(spool).not.toHaveBeenCalled();
+  });
+
+  it('reports the segment deadline during optional retention without invalidating the commit', async () => {
+    const deadline: AbortController = createSegmentDeadline();
+    const fixture: Fixture = await createFixture({
+      onStart: (path: string): void => {
+        if (path === 'result.zip') {
+          deadline.abort(new DOMException('private', 'TimeoutError'));
+          deadline.signal.throwIfAborted();
+        }
+      },
+    });
+    const result: KnowledgeSyncParsedDocumentResponse = await synchronizePinned(fixture);
+    expect(result).toMatchObject({
+      completed: true,
+      archiveRetention: { outcome: 'segment_deadline', stage: 'transfer', bytesRead: 0 },
+    });
+    expect(fixture.objects.has('result.zip')).toBe(false);
+    expect(fixture.objects.has('.knowhere-sdk/commit.json')).toBe(true);
+    expect(fixture.progress.at(-1)?.status).toBe('completed');
+  });
+
+  it('reports a failed optional storage write on both initial commit and committed resume', async () => {
+    const fixture: Fixture = await createFixture({ failPath: 'result.zip', wrapErrors: true });
+    for (let i: number = 0; i < 2; i += 1) {
+      const result: KnowledgeSyncParsedDocumentResponse = await synchronizePinned(fixture);
+      expect(result).toMatchObject({
+        completed: true,
+        archiveRetention: { outcome: 'failed', stage: 'transfer' },
+      });
+      expect(JSON.stringify(result.archiveRetention)).not.toContain('result.zip');
+    }
+  });
+
+  it('reports when the post-commit download cannot start', async () => {
+    const fixture: Fixture = await createFixture();
+    const original: typeof fetch = fetch;
+    let downloads: number = 0;
+    vi.stubGlobal('fetch', (url: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      if (!new Headers(init?.headers).has('range') && ++downloads === 2)
+        return Promise.resolve(new Response(null, { status: 503 }));
+      return original(url, init);
+    });
+    await expect(synchronizePinned(fixture)).resolves.toMatchObject({
+      completed: true,
+      archiveRetention: { outcome: 'failed', stage: 'download', bytesRead: 0, httpStatus: 503 },
+    });
   });
 
   it('fails closed if the Range directory and the hashed response disagree even on metadata', async () => {
@@ -359,7 +410,10 @@ describe('verification from a Range directory', () => {
         );
       return original(url, init);
     });
-    await expect(synchronizePinned(fixture)).resolves.toMatchObject({ completed: true });
+    await expect(synchronizePinned(fixture)).resolves.toMatchObject({
+      completed: true,
+      archiveRetention: { outcome: 'failed', stage: 'checksum' },
+    });
     expect(downloads).toBe(2);
     expect(fixture.objects.has('result.zip')).toBe(false);
     expect(fixture.objects.has('.knowhere-sdk/commit.json')).toBe(true);
